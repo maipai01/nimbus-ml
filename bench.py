@@ -34,6 +34,8 @@ def main():
     ap.add_argument("--ai", type=int, default=0, help="also call Gemini on the first N images")
     ap.add_argument("--sky", type=float, default=config.SKY_ROI)
     ap.add_argument("--out", default="eval_out")
+    ap.add_argument("--rule", action="store_true", help="evaluate the v1 HSV rule instead of the SVM")
+    ap.add_argument("--ai-delay", type=float, default=3.0, help="seconds between Gemini calls (free-tier rate limit)")
     args = ap.parse_args()
 
     root = Path(args.dataset)
@@ -48,6 +50,8 @@ def main():
     labels = sorted({lbl for _, lbl in items} | set(cloud.LABELS))
     confusion = {t: {p: 0 for p in labels} for t in labels}
     times, rows, ai_times, ai_rows = [], [], [], []
+    step = max(1, len(items) // args.ai) if args.ai else 0
+    ai_pick = set(range(0, len(items), step)[: args.ai]) if args.ai else set()  # evenly spread over classes
 
     for i, (path, truth) in enumerate(items):
         img = cv2.imread(str(path))
@@ -57,7 +61,7 @@ def main():
         per = []
         for _ in range(args.runs):
             t0 = time.perf_counter()
-            res, m = cloud.analyze(img, "", args.sky)
+            res, m = cloud.analyze(img, "", args.sky, use_svm=not args.rule)
             per.append((time.perf_counter() - t0) * 1000)
         ms = statistics.median(per)
         times.append(ms)
@@ -69,16 +73,27 @@ def main():
                     (0, 255, 0) if ok else (0, 0, 255), 2, cv2.LINE_AA)
         cv2.imwrite(str(out / ("correct" if ok else "wrong") / f"{truth}__{path.stem}.jpg"), ann)
         row = {"file": str(path), "truth": truth, "pred": pred, "ok": ok, "ms": round(ms, 2), **res}
-        if i < args.ai and ai.enabled():
-            _, jpg = cv2.imencode(".jpg", cv2.resize(ann, (768, int(768 * ann.shape[0] / ann.shape[1]))))
-            t0 = time.perf_counter()
-            adv = ai.advise(jpg.tobytes(), res, {}, None)
-            dt = (time.perf_counter() - t0) * 1000
+        if i in ai_pick and ai.enabled():
+            # raw image + no CV hints, so the AI is judged on its own
+            _, jpg = cv2.imencode(".jpg", cv2.resize(img, (768, int(768 * img.shape[0] / img.shape[1]))))
+            adv, dt = None, 0.0
+            for attempt in range(3):  # transient network / quota errors
+                t0 = time.perf_counter()
+                adv = ai.advise(jpg.tobytes(), {}, {}, None)
+                dt = (time.perf_counter() - t0) * 1000
+                if adv:
+                    break
+                time.sleep(10 * (attempt + 1))
+            time.sleep(args.ai_delay)
             if adv:
+                ai_pred = "rain_cloud" if adv["rain_risk"] >= 50 else "not_rain"
+                ai_ok = (ai_pred == "rain_cloud") == (truth == "rain_cloud")
                 ai_times.append(dt)
                 ai_rows.append({"file": str(path), "truth": truth, "ai_rain_risk": adv["rain_risk"],
-                                "ai_action": adv["action"], "ms": round(dt, 1)})
+                                "ai_action": adv["action"], "ai_ok": ai_ok, "ms": round(dt, 1),
+                                "reason_th": adv.get("reason_th")})
                 row.update({"ai_rain_risk": adv["rain_risk"], "ai_action": adv["action"], "ai_ms": round(dt, 1)})
+                print(f"      AI risk={adv['rain_risk']:>3} -> {'OK' if ai_ok else 'BAD'} ({dt:.0f} ms)")
         rows.append(row)
         print(f"[{'OK ' if ok else 'BAD'}] {truth:>10} -> {pred:<10} {ms:6.2f} ms  {path.name}")
 
@@ -96,7 +111,7 @@ def main():
             per_class[c] = {"precision": round(prec, 3), "recall": round(rec, 3), "support": support}
     mean_ms = statistics.mean(times)
     report = {
-        "model": cloud.MODEL_NAME, "images": n, "accuracy": round(correct / n, 4),
+        "model": rows[0]["model"] if rows else "", "images": n, "accuracy": round(correct / n, 4),
         "per_class": per_class, "confusion_matrix": confusion,
         "latency_ms": {"mean": round(mean_ms, 2), "median": round(statistics.median(times), 2),
                        "p95": round(sorted(times)[int(0.95 * (n - 1))], 2)},
@@ -105,6 +120,10 @@ def main():
     }
     if ai_times:
         report["ai"] = {"model": config.GEMINI_MODEL, "calls": len(ai_times),
+                        "rain_vs_not_accuracy": round(sum(r["ai_ok"] for r in ai_rows) / len(ai_rows), 4),
+                        "svm_same_images_rain_vs_not_accuracy": round(sum(
+                            (r["pred"] == "rain_cloud") == (r["truth"] == "rain_cloud")
+                            for r in rows if "ai_rain_risk" in r) / len(ai_rows), 4),
                         "latency_ms_mean": round(statistics.mean(ai_times), 1),
                         "fps": round(1000 / statistics.mean(ai_times), 3), "results": ai_rows}
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")

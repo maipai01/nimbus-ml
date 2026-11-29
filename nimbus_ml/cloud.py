@@ -1,21 +1,49 @@
-"""Model B — Cloud Analyzer (OpenCV, HSV colour segmentation on the Sky ROI).
+"""Cloud Analyzer (OpenCV) on the Sky ROI.
 
-Pixel classes inside the sky region (OpenCV HSV: H 0-180, S/V 0-255):
-  blue sky   : H 90-130, S > 50, V > 70
-  cloud      : S < 60 and V >= 110          (white / light grey)
-  dark cloud : S < 70 and 35 <= V < 110     (grey rain cloud, dark sky)
-Outputs cloud cover %, dark cloud %, mean brightness, and darkening rate vs the previous frame
-of the same gateway. A simple rule turns these into a weather label + rain probability.
+1. HSV pixel segmentation (OpenCV HSV: H 0-180, S/V 0-255) -> cloud cover %, dark cloud %, brightness:
+     blue sky   : H 90-130, S > 50, V > 70
+     cloud      : S < 60 and V >= 110          (white / light grey)
+     dark cloud : S < 70 and 35 <= V < 110     (grey rain cloud, dark sky)
+2. Label:
+     night      : mean brightness < 0.12
+     clear      : cloud < 15 % and blue sky > 40 %                       (rule)
+     cloudy vs rain_cloud : RBF-SVM on colour + texture features (features.py), trained on the
+                  public CCSN dataset (train_cloud.py). Falls back to the HSV rule if no model file.
 """
+import json
+import math
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-MODEL_NAME = "opencv-hsv-v1"
+from . import features
+
+MODEL_DIR = Path(__file__).parent / "models"
 LABELS = ["clear", "cloudy", "rain_cloud", "night"]
 
 _prev: dict[str, tuple[float, float]] = {}  # gateway -> (brightness, timestamp)
+
+
+def _load_svm():
+    xml, meta = MODEL_DIR / "cloud_svm.xml", MODEL_DIR / "cloud_svm.json"
+    if not (xml.exists() and meta.exists()):
+        return None, None
+    return cv2.ml.SVM_load(str(xml)), json.loads(meta.read_text())
+
+
+_svm, _meta = _load_svm()
+MODEL_NAME = "opencv-svm-v2" if _svm is not None else "opencv-hsv-v1"
+
+
+def svm_rain_probability(img_bgr: np.ndarray, sky_frac: float) -> float | None:
+    if _svm is None:
+        return None
+    x = (features.extract(img_bgr, sky_frac) - np.array(_meta["mean"], np.float32)) / np.array(_meta["std"], np.float32)
+    _, raw = _svm.predict(x.reshape(1, -1).astype(np.float32), flags=cv2.ml.STAT_MODEL_RAW_OUTPUT)
+    z = _meta["a"] * float(raw[0, 0]) + _meta["b"]
+    return 1 / (1 + math.exp(-z))
 
 
 def sky_roi(img: np.ndarray, frac: float) -> np.ndarray:
@@ -32,7 +60,8 @@ def masks(roi_bgr: np.ndarray):
     return blue, cloud, dark, v
 
 
-def classify(cloud_pct: float, dark_pct: float, brightness: float) -> tuple[str, float]:
+def classify_rule(cloud_pct: float, dark_pct: float, brightness: float) -> tuple[str, float]:
+    """v1 hand-set HSV rule (kept as fallback and as the 'before' baseline for evaluation)."""
     if brightness < 0.12:
         label = "night"
     elif dark_pct > 40:
@@ -41,14 +70,25 @@ def classify(cloud_pct: float, dark_pct: float, brightness: float) -> tuple[str,
         label = "cloudy"
     else:
         label = "clear"
-    # heuristic probability in [0, 1]
     p = 0.05 + 0.9 * min(1.0, dark_pct / 60) + 0.1 * max(0.0, (cloud_pct - 50) / 50)
     if label == "night":
         p = min(p, 0.5)  # camera is unreliable at night
     return label, round(float(min(1.0, p)), 3)
 
 
-def analyze(img_bgr: np.ndarray, gateway_id: str = "", sky_frac: float = 0.5) -> tuple[dict, np.ndarray]:
+def classify(img_bgr, sky_frac, cloud_pct, dark_pct, blue_pct, brightness, use_svm=True) -> tuple[str, float]:
+    p_svm = svm_rain_probability(img_bgr, sky_frac) if use_svm else None
+    if p_svm is None:
+        return classify_rule(cloud_pct, dark_pct, brightness)
+    if brightness < 0.12:
+        return "night", round(min(p_svm, 0.5), 3)
+    if cloud_pct < 15 and blue_pct > 40:
+        return "clear", round(min(p_svm, 0.1), 3)
+    return ("rain_cloud" if p_svm >= 0.5 else "cloudy"), round(p_svm, 3)
+
+
+def analyze(img_bgr: np.ndarray, gateway_id: str = "", sky_frac: float = 0.5,
+            use_svm: bool = True) -> tuple[dict, np.ndarray]:
     """Returns (result dict, dark-cloud mask for the sky ROI)."""
     roi = sky_roi(img_bgr, sky_frac)
     small = cv2.resize(roi, (320, max(1, int(320 * roi.shape[0] / roi.shape[1]))), interpolation=cv2.INTER_AREA)
@@ -67,9 +107,11 @@ def analyze(img_bgr: np.ndarray, gateway_id: str = "", sky_frac: float = 0.5) ->
     if gateway_id:
         _prev[gateway_id] = (brightness, now)
 
-    label, p = classify(cloud_pct, dark_pct, brightness)
-    result = {"model": MODEL_NAME, "cloud_cover_pct": round(cloud_pct, 1), "dark_cloud_pct": round(dark_pct, 1),
-              "blue_sky_pct": round(100.0 * blue.sum() / total, 1), "sky_brightness": round(brightness, 3),
+    blue_pct = 100.0 * blue.sum() / total
+    label, p = classify(img_bgr, sky_frac, cloud_pct, dark_pct, blue_pct, brightness, use_svm)
+    result = {"model": MODEL_NAME if use_svm else "opencv-hsv-v1", "cloud_cover_pct": round(cloud_pct, 1),
+              "dark_cloud_pct": round(dark_pct, 1),
+              "blue_sky_pct": round(blue_pct, 1), "sky_brightness": round(brightness, 3),
               "darkening_rate": rate, "weather_label": label, "rain_probability": p, "laundry_count": None}
     full_masks = {
         "cloud": cv2.resize(cloud.astype(np.uint8), (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_NEAREST),

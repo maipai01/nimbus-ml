@@ -43,10 +43,12 @@ def enabled() -> bool:
 def advise(jpeg_bytes: bytes, cv: dict, sensors: dict, rule_risk) -> dict | None:
     if not enabled():
         return None
-    for model in config.GEMINI_MODELS:
-        result = _call(model, jpeg_bytes, cv, sensors, rule_risk)
-        if result:
-            return result
+    for attempt in range(2):  # second round covers short network drops
+        for model in config.GEMINI_MODELS:
+            result = _call(model, jpeg_bytes, cv, sensors, rule_risk)
+            if result:
+                return result
+        time.sleep(3)
     return None
 
 

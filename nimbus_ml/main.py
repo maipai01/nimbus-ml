@@ -34,11 +34,14 @@ def process(client: mqtt.Client, req: dict):
     annotated = cloud.annotate(img, cv, m, config.SKY_ROI)
     advice = None
     t_ai = None
-    if req.get("call_ai") and ai.enabled():
-        small = cv2.resize(annotated, (768, int(768 * annotated.shape[0] / annotated.shape[1])))
-        ok, jpg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    skip_reason = None
+    if not req.get("call_ai"):
+        skip_reason = "budget"            # backend decided (daily budget / interval / no change)
+    elif cv["weather_label"] == "night":
+        skip_reason = "night"             # camera useless at night -> save quota, rules use sensors
+    if skip_reason is None and ai.enabled():
         t1 = time.perf_counter()
-        advice = ai.advise(jpg.tobytes(), cv, req.get("sensor_summary") or {}, req.get("rule_risk"))
+        advice = ai.advise(ai.shrink_jpeg(img), cv, req.get("sensor_summary") or {}, req.get("rule_risk"))
         t_ai = (time.perf_counter() - t1) * 1000
         if advice:
             annotated = cloud.annotate(img, cv, m, config.SKY_ROI, advice)
@@ -57,7 +60,7 @@ def process(client: mqtt.Client, req: dict):
     if t_ai is not None:
         latency["ai"] = round(t_ai, 1)
     msg = {"image_id": req["image_id"], "gateway_id": gw, "ts": time.time(), "cv": cv, "ai": advice,
-           "latency_ms": latency, "annotated": uploaded}
+           "ai_skipped": None if advice else (skip_reason or "failed"), "latency_ms": latency, "annotated": uploaded}
     client.publish(f"nimbus/ai/{gw}/inference", json.dumps(msg), qos=1)
     log.info("image %s -> %s cloud=%.0f%% dark=%.0f%% ai=%s (%.0f ms)", req["image_id"], cv["weather_label"],
              cv["cloud_cover_pct"], cv["dark_cloud_pct"], advice and advice.get("rain_risk"), latency["total"])

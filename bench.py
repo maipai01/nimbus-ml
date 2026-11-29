@@ -75,11 +75,11 @@ def main():
         row = {"file": str(path), "truth": truth, "pred": pred, "ok": ok, "ms": round(ms, 2), **res}
         if i in ai_pick and ai.enabled():
             # raw image + no CV hints, so the AI is judged on its own
-            _, jpg = cv2.imencode(".jpg", cv2.resize(img, (768, int(768 * img.shape[0] / img.shape[1]))))
+            small = ai.shrink_jpeg(img)  # same 512 px / low-res path as production
             adv, dt = None, 0.0
             for attempt in range(3):  # transient network / quota errors
                 t0 = time.perf_counter()
-                adv = ai.advise(jpg.tobytes(), {}, {}, None)
+                adv = ai.advise(small, {}, {}, None)
                 dt = (time.perf_counter() - t0) * 1000
                 if adv:
                     break
@@ -91,7 +91,8 @@ def main():
                 ai_times.append(dt)
                 ai_rows.append({"file": str(path), "truth": truth, "ai_rain_risk": adv["rain_risk"],
                                 "ai_action": adv["action"], "ai_ok": ai_ok, "ms": round(dt, 1),
-                                "reason_th": adv.get("reason_th")})
+                                "reason_th": adv.get("reason_th"), "model": adv.get("model"),
+                                "tokens": (adv.get("tokens") or {}).get("total")})
                 row.update({"ai_rain_risk": adv["rain_risk"], "ai_action": adv["action"], "ai_ms": round(dt, 1)})
                 print(f"      AI risk={adv['rain_risk']:>3} -> {'OK' if ai_ok else 'BAD'} ({dt:.0f} ms)")
         rows.append(row)
@@ -118,6 +119,13 @@ def main():
         "fps": round(1000 / mean_ms, 1),
         "machine": os.environ.get("COMPUTERNAME") or os.uname().nodename,
     }
+    # What the Decision Engine actually needs: "rain cloud" vs "no rain cloud"
+    tp = sum(r["truth"] == "rain_cloud" and r["pred"] == "rain_cloud" for r in rows)
+    fp = sum(r["truth"] != "rain_cloud" and r["pred"] == "rain_cloud" for r in rows)
+    fn = sum(r["truth"] == "rain_cloud" and r["pred"] != "rain_cloud" for r in rows)
+    tn = n - tp - fp - fn
+    report["rain_vs_not"] = {"accuracy": round((tp + tn) / n, 4), "precision": round(tp / (tp + fp), 4) if tp + fp else 0,
+                             "recall": round(tp / (tp + fn), 4) if tp + fn else 0, "tp": tp, "fp": fp, "fn": fn, "tn": tn}
     if ai_times:
         report["ai"] = {"model": config.GEMINI_MODEL, "calls": len(ai_times),
                         "rain_vs_not_accuracy": round(sum(r["ai_ok"] for r in ai_rows) / len(ai_rows), 4),
@@ -125,7 +133,9 @@ def main():
                             (r["pred"] == "rain_cloud") == (r["truth"] == "rain_cloud")
                             for r in rows if "ai_rain_risk" in r) / len(ai_rows), 4),
                         "latency_ms_mean": round(statistics.mean(ai_times), 1),
-                        "fps": round(1000 / statistics.mean(ai_times), 3), "results": ai_rows}
+                        "fps": round(1000 / statistics.mean(ai_times), 3),
+                        "tokens_per_call_mean": round(statistics.mean(r["tokens"] or 0 for r in ai_rows), 1),
+                        "results": ai_rows}
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     with open(out / "results.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=sorted({k for r in rows for k in r}))
@@ -137,6 +147,7 @@ def main():
     print(" " * 12 + "".join(f"{p:>11}" for p in labels))
     for t in labels:
         print(f"{t:>12}" + "".join(f"{confusion[t][p]:>11}" for p in labels))
+    print("rain vs not-rain:", report["rain_vs_not"])
     if ai_times:
         print(f"Gemini: {len(ai_times)} calls, mean {statistics.mean(ai_times):.0f} ms")
     print(f"report -> {out / 'report.json'}")

@@ -6,3 +6,6 @@ eval_out/
 eval_*/
 dataset/
 dataset_raw/
+eval3_*/
+eval_*.log
+*.log

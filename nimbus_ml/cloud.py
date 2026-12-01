@@ -128,9 +128,9 @@ def annotate(img_bgr: np.ndarray, result: dict, m: dict, sky_frac: float, ai: di
     overlay[m["cloud"] > 0] = (255, 200, 120)   # light blue tint = cloud
     overlay[m["dark"] > 0] = (40, 40, 220)      # red tint = dark / rain cloud
     out[:roi_h] = cv2.addWeighted(overlay, 0.35, out[:roi_h], 0.65, 0)
-    cv2.line(out, (0, roi_h), (w, roi_h), (0, 255, 255), 2)
-    cv2.putText(out, "SKY ROI", (8, roi_h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(out, "LAUNDRY ROI", (8, roi_h + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+    if roi_h < h - 2:  # only when part of the frame is not sky
+        cv2.line(out, (0, roi_h), (w, roi_h), (0, 255, 255), 2)
+        cv2.putText(out, "SKY ROI", (8, roi_h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
     lines = [f"{result['weather_label']}  p(rain)={result['rain_probability']:.2f}",
              f"cloud {result['cloud_cover_pct']:.0f}%  dark {result['dark_cloud_pct']:.0f}%  "
              f"bright {result['sky_brightness']:.2f}"]

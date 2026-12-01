@@ -20,4 +20,4 @@ GEMINI_COOLDOWN_SEC = int(os.environ.get("GEMINI_COOLDOWN_SEC", "900"))
 GEMINI_TIMEOUT_SEC = float(os.environ.get("GEMINI_TIMEOUT_SEC", "20"))
 
 # Fraction of the image height that is sky (top part). The rest is the laundry rack.
-SKY_ROI = float(os.environ.get("SKY_ROI", "0.5"))
+SKY_ROI = float(os.environ.get("SKY_ROI", "1.0"))  # fraction of the image (from the top) that is sky; 1.0 = sky only

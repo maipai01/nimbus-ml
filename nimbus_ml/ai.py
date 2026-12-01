@@ -35,9 +35,11 @@ SCHEMA = {
     "required": ["rain_risk", "eta_minutes", "action", "laundry_visible", "reason_th", "line_message_th"],
 }
 
-PROMPT = ("Smart balcony roof protecting drying laundry in Bangkok. Fixed camera: top {sky}% = sky, bottom = "
-          "laundry rack. CV: {cv}. Sensors: {sensors}. Rule risk: {rule}/100. Estimate rain here within 60 min. "
-          "Prefer closing early over wet laundry; if the image is dark/unclear trust sensors. Thai text fields.")
+PROMPT = ("Smart balcony drying rack in Bangkok: a servo folds it under the eaves (action close) or unfolds it "
+          "into the sun (action open). Fixed camera pointed at the sky (top {sky}% of the image is sky; the "
+          "laundry is not in view, set laundry_visible false). CV: {cv}. "
+          "Sensors: {sensors}. Rule risk: {rule}/100. Estimate rain here within 60 min. Prefer folding early "
+          "over wet laundry; if the image is dark/unclear trust sensors. Thai text fields (say ราวตากผ้า, not หลังคา).")
 
 _cooldown: dict[str, float] = {}  # model -> unix time until which it is skipped (quota)
 _usage = {"calls": 0, "prompt_tokens": 0, "total_tokens": 0}
